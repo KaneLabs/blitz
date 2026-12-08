@@ -1717,8 +1717,32 @@ impl Node {
                     && let Some((cluster, _side)) =
                         Cluster::from_point_exact(layout, x * scale, y * scale)
                 {
-                    let node_id = cluster.style().brush.id;
-                    if let Some(text_node) = self.tree().get(node_id)
+                    let hit = match ild.inline_edge_at(cluster.text_range().start) {
+                        None => Some((cluster.style().brush.id, true)),
+                        // The edge of an inline element: its border and padding hit the
+                        // element, its margin the parent element (or the inline root itself).
+                        Some(edge) => {
+                            let offset = x * scale - cluster.visual_offset().unwrap_or(0.0);
+                            if edge
+                                .border_and_padding(0.0, cluster.advance(), scale)
+                                .contains(&offset)
+                            {
+                                Some((edge.node_id, false))
+                            } else {
+                                self.tree()
+                                    .get(edge.node_id)
+                                    .and_then(|element| element.parent)
+                                    .filter(|&parent| {
+                                        self.tree()
+                                            .get(parent)
+                                            .is_some_and(Node::is_non_atomic_inline)
+                                    })
+                                    .map(|parent| (parent, false))
+                            }
+                        }
+                    };
+                    if let Some((node_id, is_text)) = hit
+                        && let Some(text_node) = self.tree().get(node_id)
                         && !text_node.primary_styles().is_some_and(|style| {
                             style.clone_pointer_events() == PointerEvents::None
                         })
@@ -1727,7 +1751,7 @@ impl Node {
                             node_id,
                             x,
                             y,
-                            is_text: true,
+                            is_text,
                         });
                     }
                 }
@@ -1953,6 +1977,21 @@ impl Node {
                         union(&mut line_rect, x0, y0, x1, y1);
                     }
                     PositionedLayoutItem::InlineBox(inline_box) => {
+                        if let Some(edge) = inline_layout.inline_edge(inline_box.id) {
+                            // The fragment includes the target's own border and padding, but
+                            // not its margin. The edges of elements inside it are all inside.
+                            let x = if edge.node_id == self.id {
+                                edge.border_and_padding(inline_box.x, inline_box.width, scale)
+                            } else if is_in_target(edge.node_id) {
+                                inline_box.x..inline_box.x + inline_box.width
+                            } else {
+                                continue;
+                            };
+                            let y0 = line_metrics.block_min_coord;
+                            let y1 = line_metrics.block_max_coord;
+                            union(&mut line_rect, x.start, y0, x.end.max(x.start), y1);
+                            continue;
+                        }
                         if !is_in_target(NodeId::from_u64(inline_box.id)) {
                             continue;
                         }

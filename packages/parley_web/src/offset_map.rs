@@ -261,6 +261,11 @@ impl<Id: Copy + Ord> TextOffsetMapBuilder<Id> {
         units.len() - 1
     }
 
+    /// The number of units recorded so far.
+    pub(super) fn len(&self) -> usize {
+        self.map.units.len()
+    }
+
     /// Ends the current node, whose source is `source_len` long, at `layout`.
     pub(super) fn end_node(&mut self, source_len: usize, layout: usize) {
         self.map

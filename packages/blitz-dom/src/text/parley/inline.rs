@@ -1,5 +1,6 @@
 use blitz_traits::node_id::NodeId;
 use parley::ContentWidths;
+use parley_web::INLINE_EDGE_TEXT_LEN;
 
 use super::TextBrush;
 
@@ -17,12 +18,80 @@ pub(crate) struct InlineLayoutBox {
     pub kind: InlineLayoutBoxKind,
 }
 
+/// Ids of the inline boxes of [`InlineEdge`]s have this bit set, and the edge's index in
+/// [`TextLayout`]'s edges in the low bits. In a node id, this bit is the top bit of the slot's
+/// version, which it would take over a billion reuses of the slot to reach.
+const INLINE_EDGE_BOX_ID: u64 = 1 << 63;
+
+/// The edge (margin, border and padding) on one side of a non-atomic inline element.
+///
+/// The element is a style span of its inline formatting context, which has no box of its own.
+/// Each edge that can take up room instead has a zero-height inline box in the text, which
+/// Parley's line breaking and bidi reordering place next to the element's content: the start
+/// edge before the content's first fragment, the end edge after its last fragment
+/// (`box-decoration-break: slice`).
+#[derive(Clone, Debug)]
+pub struct InlineEdge {
+    pub(crate) node_id: NodeId,
+    /// Whether this edge is the element's left side, so that its margin is on the left of the
+    /// box: its start edge if the element's content is left-to-right and its end edge if it is
+    /// right-to-left, as bidi reordering puts them there. If the content has no single
+    /// direction, the element's `direction` decides.
+    pub(crate) is_left: bool,
+    /// The width of the edge's margin in CSS px (the rest of the box is border and padding), set
+    /// by layout.
+    pub(crate) margin: f32,
+    /// The byte index in the text of the edge's characters (see [`INLINE_EDGE_TEXT_LEN`]).
+    pub(crate) text_start: usize,
+}
+
+impl InlineEdge {
+    pub(crate) fn new(node_id: NodeId, is_left: bool) -> Self {
+        Self {
+            node_id,
+            is_left,
+            margin: 0.0,
+            text_start: 0,
+        }
+    }
+
+    /// The id of the inline box of the edge at `index` in a [`TextLayout`]'s edges.
+    pub(crate) fn box_id(index: usize) -> u64 {
+        INLINE_EDGE_BOX_ID | index as u64
+    }
+
+    /// The index in a [`TextLayout`]'s edges of the edge whose inline box has id `box_id`, if it
+    /// is an edge's box rather than an atomic inline's.
+    pub(crate) fn index(box_id: u64) -> Option<usize> {
+        (box_id & INLINE_EDGE_BOX_ID != 0).then_some((box_id & !INLINE_EDGE_BOX_ID) as usize)
+    }
+
+    /// The inline element this is an edge of.
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    /// The part of the edge's inline box that is the element's border and padding, the rest
+    /// being its margin, from the box's `x` and `width` in layout units (as in a
+    /// [`PositionedInlineBox`](parley::PositionedInlineBox)).
+    pub fn border_and_padding(&self, x: f32, width: f32, scale: f32) -> std::ops::Range<f32> {
+        let margin = self.margin * scale;
+        if self.is_left {
+            x + margin..x + width
+        } else {
+            x..x + width - margin
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct TextLayout {
     pub text: String,
     pub content_widths: Option<ContentWidths>,
     pub layout: parley::layout::Layout<TextBrush>,
     pub(crate) boxes: Vec<InlineLayoutBox>,
+    /// The edges of the inline elements in the layout that take up room, in text order.
+    pub(crate) edges: Vec<InlineEdge>,
     /// Block-axis offset (in CSS px) of the line boxes from the top of the container's content
     /// box, as applied by `align-content`.
     pub block_offset: f32,
@@ -50,15 +119,52 @@ impl TextLayout {
     }
 
     /// Whether `byte_index` of `text` is the U+FFFC character that stands in for an in-flow
-    /// inline box.
+    /// inline box, or a character of an [`InlineEdge`]: characters that aren't text content.
     pub fn is_inline_box_char(&self, byte_index: usize) -> bool {
-        self.text
+        let is_inline_box = self
+            .text
             .get(byte_index..)
             .is_some_and(|rest| rest.starts_with(INLINE_BOX_CHAR))
             && self
                 .boxes
                 .iter()
-                .any(|b| b.text_index == byte_index && b.kind == InlineLayoutBoxKind::Inline)
+                .any(|b| b.text_index == byte_index && b.kind == InlineLayoutBoxKind::Inline);
+        is_inline_box || self.inline_edge_at(byte_index).is_some()
+    }
+
+    /// Whether the layout has any [`InlineEdge`]s.
+    pub fn has_inline_edges(&self) -> bool {
+        !self.edges.is_empty()
+    }
+
+    /// The inline edge whose inline box has id `box_id`, if it is an edge's box rather than an
+    /// atomic inline's.
+    pub fn inline_edge(&self, box_id: u64) -> Option<&InlineEdge> {
+        InlineEdge::index(box_id).and_then(|index| self.edges.get(index))
+    }
+
+    /// The inline edge whose characters (its U+FFFC, mark and word joiner) include `byte_index`.
+    pub fn inline_edge_at(&self, byte_index: usize) -> Option<&InlineEdge> {
+        let index = self
+            .edges
+            .partition_point(|edge| edge.text_start + INLINE_EDGE_TEXT_LEN <= byte_index);
+        self.edges
+            .get(index)
+            .filter(|edge| edge.text_start <= byte_index)
+    }
+
+    /// Records where the edges are in the text, once it is built.
+    pub(crate) fn locate_inline_edges(&mut self) {
+        if self.edges.is_empty() {
+            return;
+        }
+        for inline_box in self.layout.inline_boxes() {
+            if let Some(edge) = InlineEdge::index(inline_box.id).and_then(|i| self.edges.get_mut(i))
+            {
+                // The U+FFFC is the middle character of the edge's text
+                edge.text_start = inline_box.index - INLINE_BOX_CHAR.len_utf8();
+            }
+        }
     }
 
     /// The byte index in `text` of the U+FFFC character that stands in for `node_id`, if it is
