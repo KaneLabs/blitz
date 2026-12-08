@@ -388,6 +388,51 @@ pub(crate) fn white_space_collapse(input: stylo::WhiteSpaceCollapse) -> parley::
     }
 }
 
+/// The inline-axis edges (margin, border and padding) of an inline element that can take up
+/// room in its line. Percentages are resolved by layout, so one that may resolve to a non-zero
+/// width counts.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InlineEdges {
+    pub(crate) left: bool,
+    pub(crate) right: bool,
+    /// Whether the element is right-to-left, so that its start edge is on the right.
+    pub(crate) rtl: bool,
+}
+
+impl InlineEdges {
+    /// Whether either edge can take up room.
+    pub(crate) fn any(self) -> bool {
+        self.left || self.right
+    }
+}
+
+pub(crate) fn inline_edges(style: &stylo::ComputedValues) -> InlineEdges {
+    use style::Zero as _;
+    use style::values::computed::{BorderSideWidth, BorderStyle, LengthPercentage, Margin};
+    use stylo_taffy::CopyStyleGetters as _;
+
+    let margin = |margin: &Margin| match margin {
+        Margin::LengthPercentage(value) => !value.is_zero(),
+        Margin::Auto => false,
+        _ => true,
+    };
+    let length = |value: &LengthPercentage| !value.is_zero();
+    let border =
+        |width: &BorderSideWidth, style: BorderStyle| !style.none_or_hidden() && width.0.0 != 0;
+
+    let (margins, paddings, borders) =
+        (style.get_margin(), style.get_padding(), style.get_border());
+    InlineEdges {
+        left: margin(&margins.margin_left)
+            || length(&paddings.padding_left.0)
+            || border(&borders.border_left_width, borders.border_left_style),
+        right: margin(&margins.margin_right)
+            || length(&paddings.padding_right.0)
+            || border(&borders.border_right_width, borders.border_right_style),
+        rtl: style.clone_direction() == stylo::Direction::Rtl,
+    }
+}
+
 /// Map the css-inline-3 `alignment-baseline` and `baseline-shift` longhands (which Stylo
 /// stores in place of the `vertical-align` shorthand) to Parley's `VerticalAlign`.
 ///

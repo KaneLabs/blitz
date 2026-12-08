@@ -6,6 +6,7 @@ use stylo_taffy::CopyStyleGetters;
 use crate::net::ResourceHandler;
 use crate::node::NodeFlags;
 use crate::stylo::BlitzNode;
+use crate::text::parley::stylo_to_parley;
 use crate::tree::NodeTree;
 use crate::{
     BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
@@ -375,6 +376,15 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
         }
 
         if old.get_font() != new.get_font() {
+            return true;
+        }
+
+        // A non-atomic inline element has an inline box in its formatting context's text for
+        // each edge with margin, border or padding (see `InlineEdge`).
+        if new_box.display.outside() == DisplayOutside::Inline
+            && new_box.display.inside() == DisplayInside::Flow
+            && stylo_to_parley::inline_edges(old) != stylo_to_parley::inline_edges(new)
+        {
             return true;
         }
 

@@ -17,12 +17,14 @@ use crate::{
     layout::list::BULLET_FONT_FAMILY,
     layout::replaced::is_inline_box_element,
     node::{
-        InlineLayoutBox, InlineLayoutBoxKind, ListItemLayout, ListItemLayoutPosition, Marker,
-        TextBrush, TextLayout,
+        InlineEdge, InlineLayoutBox, InlineLayoutBoxKind, ListItemLayout, ListItemLayoutPosition,
+        Marker, TextBrush, TextLayout,
     },
     text::parley::stylo_to_parley,
 };
-use parley_web::{CaseTransform, TextTransformer, WhiteSpace, WhiteSpaceCollapser};
+use parley_web::{
+    CaseTransform, INLINE_EDGE_LINE_BREAKS, TextTransformer, WhiteSpace, WhiteSpaceCollapser,
+};
 
 pub(crate) fn build_inline_layout_into(
     nodes: &crate::NodeTree,
@@ -114,11 +116,14 @@ pub(crate) fn build_inline_layout_into(
     text_transformer.word_break(collapser.text().len());
     let boxes = &mut text_layout.boxes;
     boxes.clear();
+    let edges = &mut text_layout.edges;
+    edges.clear();
 
     if let Some(before_id) = root_node.before() {
         build_inline_layout_recursive(
             &mut builder,
             boxes,
+            edges,
             &mut collapser,
             text_transformer,
             nodes,
@@ -132,6 +137,7 @@ pub(crate) fn build_inline_layout_into(
         build_inline_layout_recursive(
             &mut builder,
             boxes,
+            edges,
             &mut collapser,
             text_transformer,
             nodes,
@@ -145,6 +151,7 @@ pub(crate) fn build_inline_layout_into(
         build_inline_layout_recursive(
             &mut builder,
             boxes,
+            edges,
             &mut collapser,
             text_transformer,
             nodes,
@@ -155,10 +162,14 @@ pub(crate) fn build_inline_layout_into(
         );
     }
 
-    let (text, offset_map) = collapser.finish();
+    let (text, offset_map) = collapser.finish(&mut builder);
+    if !text_layout.edges.is_empty() {
+        builder.set_line_break_override(Some(INLINE_EDGE_LINE_BREAKS));
+    }
     builder.build_into(&mut text_layout.layout, &text);
     text_layout.text = text;
     text_layout.offset_map = offset_map;
+    text_layout.locate_inline_edges();
     return;
 
     #[derive(Clone, Copy)]
@@ -167,10 +178,87 @@ pub(crate) fn build_inline_layout_into(
         parent: Option<u16>,
     }
 
+    /// Pushes the edge of the inline element `node_id` on its start (`is_start`) or end side,
+    /// styled as `styles` (the edge's own, and that of the element's parent), next to content
+    /// with direction `rtl` (see `parley_web::content_direction`), or else in an element with
+    /// direction `element_rtl`.
+    fn push_inline_edge(
+        builder: &mut StyleRunBuilder<TextBrush>,
+        edges: &mut Vec<InlineEdge>,
+        collapser: &mut WhiteSpaceCollapser<NodeId>,
+        styles: (u16, u16),
+        node_id: NodeId,
+        is_start: bool,
+        (rtl, element_rtl): (Option<bool>, bool),
+    ) {
+        let id = InlineEdge::box_id(edges.len());
+        let rtl = rtl.unwrap_or(element_rtl);
+        edges.push(InlineEdge::new(node_id, is_start != rtl));
+        // Its width is resolved by layout. It has no height, so it doesn't change the line's.
+        let inline_box = InlineBox {
+            id,
+            index: 0,
+            width: 0.0,
+            height: 0.0,
+            baseline: None,
+            vertical_align: Default::default(),
+        };
+        collapser.push_inline_edge(builder, styles, inline_box, is_start, rtl);
+    }
+
+    /// The direction of the content of the inline element `node_id`, if it has a single one
+    /// (see `parley_web::content_direction`). Atomic inlines, out-of-flow boxes and elements that
+    /// aren't rendered have no direction in the text, and `<br>` separates bidi paragraphs.
+    fn content_direction(nodes: &crate::NodeTree, node_id: NodeId) -> Option<bool> {
+        fn collect<'a>(nodes: &'a crate::NodeTree, node_id: NodeId, texts: &mut Vec<&'a str>) {
+            let node = &nodes[node_id];
+            for child_id in node
+                .before()
+                .into_iter()
+                .chain(node.children.iter().copied())
+            {
+                collect_node(nodes, child_id, texts);
+            }
+            if let Some(after_id) = node.after() {
+                collect_node(nodes, after_id, texts);
+            }
+        }
+        fn collect_node<'a>(nodes: &'a crate::NodeTree, node_id: NodeId, texts: &mut Vec<&'a str>) {
+            let node = &nodes[node_id];
+            match &node.data {
+                NodeData::Text(data) => texts.push(&data.content),
+                NodeData::Element(element) => {
+                    let display = node.display_style().unwrap_or(Display::inline());
+                    match (display.outside(), display.inside()) {
+                        (DisplayOutside::None, DisplayInside::Contents) => {
+                            collect(nodes, node_id, texts)
+                        }
+                        (DisplayOutside::Inline, DisplayInside::Flow)
+                            if !is_inline_box_element(&element.name.local) =>
+                        {
+                            if element.name.local == local_name!("br") {
+                                texts.push("\n");
+                            } else {
+                                collect(nodes, node_id, texts);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut texts = Vec::new();
+        collect(nodes, node_id, &mut texts);
+        parley_web::content_direction(texts)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_inline_layout_recursive(
         builder: &mut StyleRunBuilder<TextBrush>,
         boxes: &mut Vec<InlineLayoutBox>,
+        edges: &mut Vec<InlineEdge>,
         collapser: &mut WhiteSpaceCollapser<NodeId>,
         text_transformer: &mut TextTransformer,
         nodes: &crate::NodeTree,
@@ -229,6 +317,7 @@ pub(crate) fn build_inline_layout_into(
                             build_inline_layout_recursive(
                                 builder,
                                 boxes,
+                                edges,
                                 collapser,
                                 text_transformer,
                                 nodes,
@@ -243,6 +332,7 @@ pub(crate) fn build_inline_layout_into(
                             build_inline_layout_recursive(
                                 builder,
                                 boxes,
+                                edges,
                                 collapser,
                                 text_transformer,
                                 nodes,
@@ -256,6 +346,7 @@ pub(crate) fn build_inline_layout_into(
                             build_inline_layout_recursive(
                                 builder,
                                 boxes,
+                                edges,
                                 collapser,
                                 text_transformer,
                                 nodes,
@@ -269,6 +360,22 @@ pub(crate) fn build_inline_layout_into(
                     (DisplayOutside::Inline, DisplayInside::Flow)
                         if !is_inline_box_element(tag_name) =>
                     {
+                        // Which of the element's edges (margin, border and padding) can take up
+                        // room: the start edge is on the left of left-to-right content. The
+                        // directions are those of its content (if it has one) and the element.
+                        let (has_start_edge, has_end_edge, directions) = style
+                            .map(|s| stylo_to_parley::inline_edges(s))
+                            .filter(|sides| sides.any())
+                            .map(|sides| {
+                                let directions = (content_direction(nodes, node_id), sides.rtl);
+                                if directions.0.unwrap_or(sides.rtl) {
+                                    (sides.right, sides.left, directions)
+                                } else {
+                                    (sides.left, sides.right, directions)
+                                }
+                            })
+                            .unwrap_or((false, false, (None, false)));
+                        let has_edges = has_start_edge || has_end_edge;
                         if *tag_name == local_name!("br") {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             // TODO: update span id for br spans
@@ -277,6 +384,7 @@ pub(crate) fn build_inline_layout_into(
                         } else if node.before().is_some()
                             || !node.children.is_empty()
                             || node.after().is_some()
+                            || has_edges
                         {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             let style = node
@@ -292,11 +400,37 @@ pub(crate) fn build_inline_layout_into(
                                 index: style_index,
                                 parent: Some(parent_span.index),
                             };
+                            // Letter and word spacing don't apply to the edges
+                            let edge_style_index = if has_edges {
+                                builder.push_modified_style(
+                                    style_index,
+                                    Some(parent_span.index),
+                                    [
+                                        parley::StyleProperty::LetterSpacing(0.0),
+                                        parley::StyleProperty::WordSpacing(0.0),
+                                    ],
+                                )
+                            } else {
+                                style_index
+                            };
+
+                            if has_start_edge {
+                                push_inline_edge(
+                                    builder,
+                                    edges,
+                                    collapser,
+                                    (edge_style_index, parent_span.index),
+                                    node_id,
+                                    true,
+                                    directions,
+                                );
+                            }
 
                             if let Some(before_id) = node.before() {
                                 build_inline_layout_recursive(
                                     builder,
                                     boxes,
+                                    edges,
                                     collapser,
                                     text_transformer,
                                     nodes,
@@ -311,6 +445,7 @@ pub(crate) fn build_inline_layout_into(
                                 build_inline_layout_recursive(
                                     builder,
                                     boxes,
+                                    edges,
                                     collapser,
                                     text_transformer,
                                     nodes,
@@ -324,6 +459,7 @@ pub(crate) fn build_inline_layout_into(
                                 build_inline_layout_recursive(
                                     builder,
                                     boxes,
+                                    edges,
                                     collapser,
                                     text_transformer,
                                     nodes,
@@ -331,6 +467,18 @@ pub(crate) fn build_inline_layout_into(
                                     child_span,
                                     &text_transform,
                                     white_space,
+                                );
+                            }
+
+                            if has_end_edge {
+                                push_inline_edge(
+                                    builder,
+                                    edges,
+                                    collapser,
+                                    (edge_style_index, parent_span.index),
+                                    node_id,
+                                    false,
+                                    directions,
                                 );
                             }
                         }

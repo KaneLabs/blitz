@@ -6,7 +6,7 @@ pub(crate) mod stylo_to_parley;
 
 use blitz_traits::node_id::NodeId;
 
-pub use inline::{INLINE_BOX_CHAR, TextLayout, TextOffsetMap};
+pub use inline::{INLINE_BOX_CHAR, InlineEdge, TextLayout, TextOffsetMap};
 pub(crate) use inline::{InlineLayoutBox, InlineLayoutBoxKind};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

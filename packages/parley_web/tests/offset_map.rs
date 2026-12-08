@@ -2,12 +2,12 @@
 //! `StyleRunBuilder` the way a document engine would.
 
 use parley::{
-    FloatedBox, FontContext, InlineBox, Layout, LayoutContext, TextStyle, TextWrapMode,
-    WhiteSpaceCollapse,
+    FloatedBox, FontContext, InlineBox, Layout, LayoutContext, PositionedInlineBox,
+    PositionedLayoutItem, TextStyle, TextWrapMode, WhiteSpaceCollapse,
 };
 use parley_web::{
-    Affinity, CaseTransform, TextCase, TextOffsetMap, TextTransform, TextTransformer, WhiteSpace,
-    WhiteSpaceCollapser,
+    Affinity, CaseTransform, INLINE_EDGE_LINE_BREAKS, TextCase, TextOffsetMap, TextTransform,
+    TextTransformer, WhiteSpace, WhiteSpaceCollapser, content_direction,
 };
 
 /// The computed styles of a text node that the collapser and transformer read.
@@ -64,6 +64,9 @@ enum Item {
     Text(u32, &'static str, Style),
     InlineBox(u32, BoxKind),
     LineBreak(u32),
+    /// The start (`true`) or end edge of an inline element with left-to-right content, as an
+    /// inline box with an id and a width.
+    Edge(u32, bool, f32),
 }
 
 struct Laid {
@@ -160,15 +163,50 @@ fn lay_out(items: &[Item], width: Option<f32>) -> Laid {
                 collapser.push_line_break(&mut builder, root_style, node);
                 transformer.word_break(collapser.text().len());
             }
+            Item::Edge(id, is_start, width) => {
+                collapser.push_inline_edge(
+                    &mut builder,
+                    (root_style, root_style),
+                    InlineBox {
+                        id: id.into(),
+                        index: 0,
+                        width,
+                        height: 0.0,
+                        baseline: None,
+                        vertical_align: Default::default(),
+                    },
+                    is_start,
+                    false,
+                );
+            }
         }
     }
-    let (text, map) = collapser.finish();
+    if items.iter().any(|item| matches!(item, Item::Edge(..))) {
+        builder.set_line_break_override(Some(INLINE_EDGE_LINE_BREAKS));
+    }
+    let (text, map) = collapser.finish(&mut builder);
     let mut layout = builder.build(&text);
     layout.break_all_lines(width);
     Laid { text, layout, map }
 }
 
-use Item::{InlineBox as Box, LineBreak, Text};
+use Item::{Edge, InlineBox as Box, LineBreak, Text};
+
+/// The positioned inline box with id `id`, and the index of its line.
+fn positioned_box(layout: &Layout<()>, id: u64) -> (usize, PositionedInlineBox) {
+    layout
+        .lines()
+        .enumerate()
+        .find_map(|(line_index, line)| {
+            line.items().find_map(|item| match item {
+                PositionedLayoutItem::InlineBox(inline_box) if inline_box.id == id => {
+                    Some((line_index, inline_box))
+                }
+                _ => None,
+            })
+        })
+        .unwrap()
+}
 
 #[test]
 fn collapsed_white_space_across_nodes() {
@@ -290,4 +328,87 @@ fn out_of_flow_boxes_follow_pending_space() {
         .unwrap()
         .index;
     assert_eq!(anchor, 1);
+}
+
+#[test]
+fn inline_edges_are_transparent_to_white_space() {
+    // `a <span> b </span> c`, the span with a start and an end edge: each collapsible run keeps
+    // its first space, which is before the edge that the run goes across.
+    let laid = lay_out(
+        &[
+            Text(1, "a ", NORMAL),
+            Edge(10, true, 5.0),
+            Text(2, " b ", NORMAL),
+            Edge(11, false, 5.0),
+            Text(3, " c", NORMAL),
+        ],
+        None,
+    );
+    // Each edge is a left-to-right mark (the direction of `b`), U+FFFC and a word joiner.
+    assert_eq!(
+        laid.text,
+        "a \u{200E}\u{FFFC}\u{2060}b \u{2060}\u{FFFC}\u{200E}c"
+    );
+    let indices: Vec<_> = laid.layout.inline_boxes().map(|b| b.index).collect();
+    assert_eq!(indices, [5, 16]);
+    assert_eq!(laid.layout_offsets(1, 2), [0, 1, 2]);
+    // The space of " b " collapsed into the one before the start edge.
+    assert_eq!(laid.layout_offsets(2, 3), [11, 11, 12, 13]);
+    assert_eq!(laid.layout_offsets(3, 2), [22, 22, 23]);
+}
+
+#[test]
+fn white_space_at_line_ends_is_removed_inside_inline_edges() {
+    // `<span> a </span>` alone: the edges aren't content, so both spaces are removed.
+    let laid = lay_out(
+        &[
+            Edge(10, true, 5.0),
+            Text(1, " a ", NORMAL),
+            Edge(11, false, 5.0),
+        ],
+        None,
+    );
+    assert_eq!(
+        laid.text,
+        "\u{200E}\u{FFFC}\u{2060}a\u{2060}\u{FFFC}\u{200E}"
+    );
+    assert_eq!(laid.layout_offsets(1, 3), [9, 9, 10, 10]);
+}
+
+#[test]
+fn inline_edges_stay_on_the_line_of_their_content() {
+    let items = [
+        Text(1, "aaaa ", NORMAL),
+        Edge(10, true, 5.0),
+        Text(2, "bbbb", NORMAL),
+        Edge(11, false, 5.0),
+    ];
+    let unbroken = lay_out(&items, None);
+    let (_, start) = positioned_box(&unbroken.layout, 10);
+    let (_, end) = positioned_box(&unbroken.layout, 11);
+    assert!(end.x > start.x + start.width, "{start:?} {end:?}");
+
+    // The start edge would fit after "aaaa ", but "bbbb" wouldn't: the edge moves with it.
+    let broken = lay_out(&items, Some(start.x + start.width + 1.0));
+    let (start_line, _) = positioned_box(&broken.layout, 10);
+    let (end_line, _) = positioned_box(&broken.layout, 11);
+    assert_eq!((start_line, end_line), (1, 1));
+
+    // The edges and the content between them can't be broken apart.
+    let min_content = unbroken.layout.calculate_content_widths().min;
+    assert!(
+        min_content >= end.x + end.width - start.x - 0.01,
+        "{min_content} {start:?} {end:?}"
+    );
+}
+
+#[test]
+fn content_direction_of_inline_elements() {
+    let hebrew = "\u{5E9}\u{5DC}\u{5D5}\u{5DD}";
+    assert_eq!(content_direction(["a", " b"]), Some(false));
+    assert_eq!(content_direction([hebrew, " 1"]), Some(true));
+    // No single direction: the element's own direction decides
+    assert_eq!(content_direction(["abc ", hebrew]), None);
+    assert_eq!(content_direction(["123", ""]), None);
+    assert_eq!(content_direction(["a\nb"]), None);
 }

@@ -1,6 +1,9 @@
 use anyrender::{AntiAliasing, PaintScene};
 use blitz_dom::CopyStyleGetters;
-use blitz_dom::{BaseDocument, NodeId, node::TextBrush};
+use blitz_dom::{
+    BaseDocument, NodeId,
+    node::{TextBrush, TextLayout},
+};
 use kurbo::{Affine, Rect};
 use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
 use peniko::Fill;
@@ -19,58 +22,111 @@ use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
 /// Each glyph run carries the node id of the innermost inline element it belongs to
 /// (via its brush). We look up that node's `background-color` and, if non-transparent,
 /// fill a rectangle covering the run's advance and its font's ascent/descent so that the
-/// background sits behind the text.
+/// background sits behind the text. The rectangle extends over the border and padding of the
+/// element's edges (see [`blitz_dom::node::InlineEdge`]) next to the run, and an edge with no
+/// run of its element next to it gets a rectangle of its own.
 ///
 /// The inline root's own background is painted separately (as a normal block box), so
 /// runs belonging to the root are skipped to avoid drawing it twice.
-pub(crate) fn draw_inline_backgrounds<'a>(
+pub(crate) fn draw_inline_backgrounds(
     scene: &mut impl PaintScene,
-    lines: impl Iterator<Item = Line<'a, TextBrush>>,
+    text_layout: &TextLayout,
     doc: &BaseDocument,
     transform: Affine,
     inline_root_id: NodeId,
 ) {
-    for line in lines {
+    // How close an edge must be to a run to be painted with it
+    const TOUCHING: f64 = 0.01;
+
+    let background_color = |node_id: NodeId| -> Option<Color> {
+        let styles = doc.get_node(node_id)?.primary_styles()?;
+        let current_color = styles.clone_color();
+        let color = styles
+            .get_background()
+            .background_color
+            .resolve_to_absolute(&current_color)
+            .as_srgb_color();
+        (color != Color::TRANSPARENT).then_some(color)
+    };
+    let scale = text_layout.layout.scale();
+    let mut fill = |color: Color, rect: Rect| {
+        scene.fill(
+            Fill::NonZero,
+            transform,
+            color,
+            None,
+            &rect,
+            AntiAliasing::Enabled,
+        )
+    };
+
+    // The border and padding of the edges with a background on the current line
+    let mut edges: Vec<(NodeId, f64, f64)> = Vec::new();
+    for line in text_layout.layout.lines() {
+        edges.clear();
+        if text_layout.has_inline_edges() {
+            for item in line.items() {
+                if let PositionedLayoutItem::InlineBox(inline_box) = item
+                    && let Some(edge) = text_layout.inline_edge(inline_box.id)
+                    && background_color(edge.node_id()).is_some()
+                {
+                    let x = edge.border_and_padding(inline_box.x, inline_box.width, scale);
+                    if x.end > x.start {
+                        edges.push((edge.node_id(), x.start as f64, x.end as f64));
+                    }
+                }
+            }
+        }
+
+        // The block extent of an edge without a run of its element next to it
+        let mut fallback_extent = None;
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
 
+            let metrics = glyph_run.run().font_metrics();
+            let baseline = glyph_run.baseline() as f64;
+            let y0 = baseline - metrics.ascent as f64;
+            let y1 = baseline + metrics.descent as f64;
+            if fallback_extent.is_none() {
+                fallback_extent = Some((y0, y1));
+            }
+
             let node_id = glyph_run.style().brush.id;
             if node_id == inline_root_id {
                 continue;
             }
-
-            let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
+            let Some(bg_color) = background_color(node_id) else {
                 continue;
             };
 
-            let current_color = styles.clone_color();
-            let bg_color = styles
-                .get_background()
-                .background_color
-                .resolve_to_absolute(&current_color)
-                .as_srgb_color();
-            if bg_color == Color::TRANSPARENT {
-                continue;
+            let mut x0 = glyph_run.offset() as f64;
+            let mut x1 = x0 + glyph_run.advance() as f64;
+            // Take in the element's edges on either side of the run
+            edges.retain(|&(id, start, end)| {
+                if id != node_id {
+                    true
+                } else if (end - x0).abs() < TOUCHING {
+                    x0 = start;
+                    false
+                } else if (start - x1).abs() < TOUCHING {
+                    x1 = end;
+                    false
+                } else {
+                    true
+                }
+            });
+            fill(bg_color, Rect::new(x0, y0, x1, y1));
+        }
+
+        // Edges with no run of their element next to them (e.g. of an empty element)
+        if let Some((y0, y1)) = fallback_extent {
+            for &(node_id, x0, x1) in &edges {
+                if let Some(bg_color) = background_color(node_id) {
+                    fill(bg_color, Rect::new(x0, y0, x1, y1));
+                }
             }
-
-            let metrics = glyph_run.run().font_metrics();
-            let x = glyph_run.offset() as f64;
-            let w = glyph_run.advance() as f64;
-            let baseline = glyph_run.baseline() as f64;
-            let y0 = baseline - metrics.ascent as f64;
-            let y1 = baseline + metrics.descent as f64;
-            let rect = Rect::new(x, y0, x + w, y1);
-
-            scene.fill(
-                Fill::NonZero,
-                transform,
-                bg_color,
-                None,
-                &rect,
-                AntiAliasing::Enabled,
-            );
         }
     }
 }

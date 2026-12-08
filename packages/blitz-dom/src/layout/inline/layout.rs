@@ -23,7 +23,7 @@ use stylo_taffy::StyleFlags;
 
 use crate::layout::LayoutPassState;
 use crate::layout::resolve_calc_value;
-use crate::node::InlineLayoutBoxKind;
+use crate::node::{InlineEdge, InlineLayoutBoxKind, TextLayout};
 use crate::text::parley::stylo_to_parley;
 
 /// Subtract a child's margins from the definite axes of the available space it is laid out in.
@@ -315,6 +315,38 @@ impl LayoutPassState<'_> {
         }
     }
 
+    /// The margin and the border + padding widths of the left (`is_left`) or right edge of the
+    /// non-atomic inline element `node_id`, with percentages resolved against `percent_basis`.
+    fn inline_edge_widths(
+        &self,
+        node_id: NodeId,
+        is_left: bool,
+        percent_basis: Option<f32>,
+    ) -> (f32, f32) {
+        // Percentages resolve against zero when sizing under an intrinsic constraint
+        // (css-sizing-3 § 5.2.1), and the calc() around them still applies.
+        let basis = Some(percent_basis.unwrap_or(0.0));
+        let parent_size = Size {
+            width: basis,
+            height: basis,
+        };
+        let style = self.child_layout_style(&self.nodes[node_id]);
+        let margin = style
+            .margin()
+            .resolve_or_zero(parent_size, resolve_calc_value);
+        let padding = style
+            .padding()
+            .resolve_or_zero(parent_size, resolve_calc_value);
+        let border = style
+            .border()
+            .resolve_or_zero(parent_size, resolve_calc_value);
+        if is_left {
+            (margin.left, border.left + padding.left)
+        } else {
+            (margin.right, border.right + padding.right)
+        }
+    }
+
     /// The out-of-flow positions for which an inline span between the inline box `box_id` and its
     /// inline root `root_id` is a containing block (as `SPAN_*_CB` flags)
     fn inline_span_cb_flags(&self, root_id: NodeId, box_id: NodeId) -> StyleFlags {
@@ -519,8 +551,21 @@ impl LayoutPassState<'_> {
 
         // Update inline boxes
         let inline_box_count = inline_layout.layout.inline_boxes().len();
+        let TextLayout { layout, edges, .. } = &mut *inline_layout;
         for index in 0..inline_box_count {
-            inline_layout.layout.edit_inline_box(index, |ibox| {
+            layout.edit_inline_box(index, |ibox| {
+                // The edge of a non-atomic inline element takes up its margin, border and padding
+                if let Some(edge) = InlineEdge::index(ibox.id).and_then(|i| edges.get_mut(i)) {
+                    let (margin, border_padding) = self.inline_edge_widths(
+                        edge.node_id,
+                        edge.is_left,
+                        child_inputs.parent_size.width,
+                    );
+                    edge.margin = margin;
+                    ibox.width = (margin + border_padding) * scale;
+                    return;
+                }
+
                 let style = self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
                 let margin = style
                     .margin()
@@ -1082,11 +1127,16 @@ impl LayoutPassState<'_> {
 
         // Store sizes and positions of inline boxes. Walking a line's items builds every
         // glyph run on it, so lines are only walked when there are boxes to find.
-        let has_inline_boxes = inline_layout.layout.inline_boxes().len() > 0;
+        let has_inline_boxes =
+            inline_layout.layout.inline_boxes().len() > inline_layout.edges.len();
         let lines = has_inline_boxes.then(|| inline_layout.layout.lines());
         for line in lines.into_iter().flatten() {
             for item in line.items() {
                 if let parley::layout::PositionedLayoutItem::InlineBox(ibox) = item {
+                    // Inline edges have no node of their own to position
+                    if InlineEdge::index(ibox.id).is_some() {
+                        continue;
+                    }
                     let node = &self.nodes[NodeId::from_u64(ibox.id)];
                     let style = self.child_layout_style(node);
                     let padding = style
